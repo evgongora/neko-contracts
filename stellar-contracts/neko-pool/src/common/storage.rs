@@ -3,9 +3,9 @@ use soroban_sdk::{Address, Env, Map, Symbol, panic_with_error};
 use crate::common::error::Error;
 use crate::common::types::{
     AssetType, AuctionData, CDP, DataKey, AUCTION_BUMP, AUCTION_TTL,
-    INSTANCE_BUMP, INSTANCE_TTL, InterestRateParams, PoolState, PROPOSAL_BUMP, PROPOSAL_TTL,
-    QUEUED_CONFIG_BUMP, QUEUED_CONFIG_TTL, QueuedReserveConfig, ReserveData, SHARED_BUMP,
-    SHARED_TTL, USER_BUMP, USER_TTL, UserAssetKey,
+    INSTANCE_BUMP, INSTANCE_TTL, InterestRateParams, OracleConfig, PoolState, PROPOSAL_BUMP,
+    PROPOSAL_TTL, QUEUED_CONFIG_BUMP, QUEUED_CONFIG_TTL, QueuedReserveConfig, ReserveData,
+    SHARED_BUMP, SHARED_TTL, USER_BUMP, USER_TTL, UserAssetKey,
 };
 
 /// Storage operations for the lending pool.
@@ -332,6 +332,72 @@ impl Storage {
     pub fn set_collateral_factor(env: &Env, token: &Address, factor: u32) {
         let key = DataKey::CollateralFactor(token.clone());
         env.storage().persistent().set(&key, &factor);
+        Self::extend_shared_ttl(env, &key);
+    }
+
+    // =========================================================================
+    // Oracle safety: per-asset config, circuit breaker, last accepted price
+    // (persistent SHARED, keyed by token address)
+    // =========================================================================
+
+    /// Per-asset oracle config, falling back to the global default when unset.
+    pub fn get_oracle_config(env: &Env, asset: &Address) -> OracleConfig {
+        let key = DataKey::OracleConfig(asset.clone());
+        if let Some(cfg) = env.storage().persistent().get::<_, OracleConfig>(&key) {
+            Self::extend_shared_ttl(env, &key);
+            return cfg;
+        }
+        Self::get_default_oracle_config(env)
+    }
+
+    pub fn set_oracle_config(env: &Env, asset: &Address, config: &OracleConfig) {
+        let key = DataKey::OracleConfig(asset.clone());
+        env.storage().persistent().set(&key, config);
+        Self::extend_shared_ttl(env, &key);
+    }
+
+    pub fn get_default_oracle_config(env: &Env) -> OracleConfig {
+        Self::extend_instance_ttl(env);
+        env.storage()
+            .instance()
+            .get(&DataKey::OracleDefaultConfig)
+            .unwrap_or_else(OracleConfig::default_config)
+    }
+
+    pub fn set_default_oracle_config(env: &Env, config: &OracleConfig) {
+        env.storage()
+            .instance()
+            .set(&DataKey::OracleDefaultConfig, config);
+        Self::extend_instance_ttl(env);
+    }
+
+    pub fn is_circuit_breaker_tripped(env: &Env, asset: &Address) -> bool {
+        let key = DataKey::OracleBreaker(asset.clone());
+        let val: Option<bool> = env.storage().persistent().get(&key);
+        if val.is_some() {
+            Self::extend_shared_ttl(env, &key);
+        }
+        val.unwrap_or(false)
+    }
+
+    pub fn set_circuit_breaker(env: &Env, asset: &Address, tripped: bool) {
+        let key = DataKey::OracleBreaker(asset.clone());
+        env.storage().persistent().set(&key, &tripped);
+        Self::extend_shared_ttl(env, &key);
+    }
+
+    pub fn get_last_oracle_price(env: &Env, asset: &Address) -> Option<i128> {
+        let key = DataKey::OracleLastPrice(asset.clone());
+        let val: Option<i128> = env.storage().persistent().get(&key);
+        if val.is_some() {
+            Self::extend_shared_ttl(env, &key);
+        }
+        val
+    }
+
+    pub fn set_last_oracle_price(env: &Env, asset: &Address, price: i128) {
+        let key = DataKey::OracleLastPrice(asset.clone());
+        env.storage().persistent().set(&key, &price);
         Self::extend_shared_ttl(env, &key);
     }
 

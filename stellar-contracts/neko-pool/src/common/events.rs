@@ -145,6 +145,23 @@ pub struct AdminChangedEvent {
     pub new_admin: Address,
 }
 
+#[contractevent]
+pub struct CircuitBreakerTrippedEvent {
+    pub asset: Address,
+    /// 1 = invalid price, 2 = stale, 3 = confidence, 4 = deviation, 0 = feed unavailable.
+    pub reason: u32,
+}
+
+#[contractevent]
+pub struct CircuitBreakerResetEvent {
+    pub asset: Address,
+}
+
+#[contractevent]
+pub struct OracleConfigSetEvent {
+    pub asset: Address,
+}
+
 /// Helper struct for publishing events
 pub struct Events;
 
@@ -417,6 +434,28 @@ impl Events {
     pub fn admin_changed(env: &soroban_sdk::Env, new_admin: &Address) {
         AdminChangedEvent {
             new_admin: new_admin.clone(),
+        }
+        .publish(env);
+    }
+
+    pub fn circuit_breaker_tripped(env: &soroban_sdk::Env, asset: &Address, reason: u32) {
+        CircuitBreakerTrippedEvent {
+            asset: asset.clone(),
+            reason,
+        }
+        .publish(env);
+    }
+
+    pub fn circuit_breaker_reset(env: &soroban_sdk::Env, asset: &Address) {
+        CircuitBreakerResetEvent {
+            asset: asset.clone(),
+        }
+        .publish(env);
+    }
+
+    pub fn oracle_config_set(env: &soroban_sdk::Env, asset: &Address) {
+        OracleConfigSetEvent {
+            asset: asset.clone(),
         }
         .publish(env);
     }

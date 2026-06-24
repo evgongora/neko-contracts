@@ -335,6 +335,37 @@ pub struct PriceData {
     pub timestamp: u64,
 }
 
+/// Default staleness window applied to assets without an explicit `OracleConfig`.
+/// 7 days — preserves the protocol's original behaviour.
+pub const DEFAULT_ORACLE_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Per-asset oracle validation rules. A `0` value disables the matching check.
+///
+/// The SEP-40 feeds used here expose only `price` and `timestamp`, so `min_confidence`
+/// is enforced as a minimum acceptable price magnitude (a price floor): readings below
+/// it are treated as untrustworthy.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct OracleConfig {
+    /// Maximum age of a reading before it is rejected as stale.
+    pub max_age_seconds: u64,
+    /// Minimum acceptable price; `0` disables the check.
+    pub min_confidence: i128,
+    /// Maximum allowed move (basis points) versus the last accepted price; `0` disables it.
+    pub deviation_threshold_bps: u32,
+}
+
+impl OracleConfig {
+    /// Backwards-compatible default: 7-day staleness, confidence/deviation checks off.
+    pub fn default_config() -> Self {
+        Self {
+            max_age_seconds: DEFAULT_ORACLE_MAX_AGE_SECONDS,
+            min_confidence: 0,
+            deviation_threshold_bps: 0,
+        }
+    }
+}
+
 // ============================================================================
 // ROUNDING HELPERS (12 decimals)
 // ============================================================================
@@ -483,6 +514,8 @@ pub enum DataKey {
     ReserveFactor,
     OriginationFeeRate,
     LiquidationFeeRate,
+    // Global fallback oracle config used when an asset has no explicit OracleConfig.
+    OracleDefaultConfig,
 
     // ---- Persistent storage (per-asset config, SHARED_TTL — set by admin) ----
     TokenContract(Symbol),
@@ -490,6 +523,11 @@ pub enum DataKey {
     CollateralAssetType(Address),
     CollateralSymbol(Address),
     CollateralFactor(Address),
+
+    // ---- Oracle safety (per-asset, keyed by token address, SHARED_TTL) ----
+    OracleConfig(Address),
+    OracleBreaker(Address),
+    OracleLastPrice(Address),
 
     // ---- Persistent storage (per-asset state, SHARED_TTL) ----
     PoolBalance(Symbol),

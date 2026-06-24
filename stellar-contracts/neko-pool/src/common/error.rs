@@ -77,4 +77,10 @@ pub enum Error {
     ConfigNotUnlocked = 87,
     ConfigQueueNotFound = 88,
     ConfigAlreadyQueued = 89,
+
+    // Oracle circuit-breaker errors
+    StaleOraclePrice = 90,
+    OracleConfidenceTooLow = 91,
+    OraclePriceDeviationTooHigh = 92,
+    OracleCircuitBreakerTripped = 93,
 }
