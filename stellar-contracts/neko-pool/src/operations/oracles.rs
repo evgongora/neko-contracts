@@ -2,86 +2,172 @@ use soroban_fixed_point_math::SorobanFixedPoint;
 use soroban_sdk::{Address, Env, Symbol};
 
 use crate::common::error::Error;
+use crate::common::events::Events;
 use crate::common::storage::Storage;
-use crate::common::types::{AssetType, PriceData};
+use crate::common::types::{AssetType, OracleConfig, PriceData};
 use crate::neko_oracle::{self, Asset};
 
 /// Oracle integration for fetching prices
 pub struct Oracles;
 
 impl Oracles {
-    /// Get RWA token price from RWA Oracle
-    /// The RWA Oracle implements SEP-40, so we use Asset::Other(symbol) to query prices
-    /// We get the symbol from the RWA token contract's pegged_asset() function
+    /// Get an RWA token price from the RWA Oracle, validated against the token's
+    /// per-asset [`OracleConfig`] and circuit breaker. The config/breaker are keyed by
+    /// the collateral token address.
     pub fn get_rwa_price(env: &Env, neko_token: &Address) -> Result<PriceData, Error> {
         let oracle_client = neko_oracle::Client::new(env, &Storage::get_neko_oracle(env));
 
-        // Get the pegged asset symbol from the RWA Oracle
-        // The oracle maintains a mapping from token contract address to asset symbol
+        // The oracle maps the token contract address to its SEP-40 asset symbol.
         let pegged_asset = oracle_client.get_asset_id_from_token(neko_token);
 
-        // Convert symbol to Asset::Other (the oracle stores RWA assets as Other(symbol))
-        let asset = Asset::Other(pegged_asset);
-
-        // Get last price from oracle (SEP-40 compatible)
-        let oracle_price_data = oracle_client
-            .lastprice(&asset)
+        let data = oracle_client
+            .lastprice(&Asset::Other(pegged_asset))
             .ok_or(Error::OraclePriceFetchFailed)?;
 
-        // Validate price data
-        if oracle_price_data.price <= 0 {
-            return Err(Error::InvalidOraclePrice);
-        }
-
-        // Check if price is too old (more than 7 days)
-        let current_time = env.ledger().timestamp();
-        if oracle_price_data.timestamp + 7 * 24 * 60 * 60 < current_time {
-            return Err(Error::InvalidOraclePrice);
-        }
-
-        // Convert neko_oracle::PriceData to types::PriceData
-        let price_data = PriceData {
-            price: oracle_price_data.price,
-            timestamp: oracle_price_data.timestamp,
-        };
-
-        Ok(price_data)
+        Self::validate(env, Some(neko_token), data.price, data.timestamp)
     }
 
-    /// Get crypto asset price from Reflector Oracle
-    /// The Reflector Oracle implements SEP-40, so we use Asset::Other(symbol) to query prices
+    /// Get a crypto asset price from the Reflector Oracle, validated against the asset's
+    /// per-asset [`OracleConfig`] and circuit breaker. The breaker is keyed by the asset's
+    /// registered token contract address; assets without one are validated against the
+    /// global default config but cannot carry a persistent breaker.
     pub fn get_crypto_price(env: &Env, asset: &Symbol) -> Result<PriceData, Error> {
-        // Reflector Oracle implements SEP-40 interface (same as RWA Oracle)
-        // We reuse neko_oracle::Client here because both oracles share the same SEP-40 interface.
-        // The client is generic - it works with any contract implementing SEP-40 methods.
+        // Both oracles share the same SEP-40 interface, so the generated client is reused.
         let oracle_client = neko_oracle::Client::new(env, &Storage::get_reflector_oracle(env));
 
-        // Convert Symbol to Asset::Other (for crypto assets like XLM, USDC, etc.)
-        let asset_enum = Asset::Other(asset.clone());
-
-        // Get last price from Reflector Oracle (SEP-40 compatible)
-        let oracle_price_data = oracle_client
-            .lastprice(&asset_enum)
+        let data = oracle_client
+            .lastprice(&Asset::Other(asset.clone()))
             .ok_or(Error::OraclePriceFetchFailed)?;
 
-        // Validate price data
-        if oracle_price_data.price <= 0 {
-            return Err(Error::InvalidOraclePrice);
+        let key = Storage::get_token_contract(env, asset);
+        Self::validate(env, key.as_ref(), data.price, data.timestamp)
+    }
+
+    /// Validate a fresh reading for `key`, honouring its config and circuit breaker.
+    /// Returns the price on success; `Err` (which reverts the caller) when the breaker is
+    /// already tripped or any configured check fails. Refreshes the deviation baseline on
+    /// healthy readings when deviation checking is enabled.
+    fn validate(
+        env: &Env,
+        key: Option<&Address>,
+        price: i128,
+        timestamp: u64,
+    ) -> Result<PriceData, Error> {
+        if let Some(k) = key
+            && Storage::is_circuit_breaker_tripped(env, k)
+        {
+            return Err(Error::OracleCircuitBreakerTripped);
         }
 
-        // Check if price is too old (more than 7 days)
-        let current_time = env.ledger().timestamp();
-        if oracle_price_data.timestamp + 7 * 24 * 60 * 60 < current_time {
-            return Err(Error::InvalidOraclePrice);
-        }
-
-        // Convert neko_oracle::PriceData to types::PriceData
-        let price_data = PriceData {
-            price: oracle_price_data.price,
-            timestamp: oracle_price_data.timestamp,
+        let config = match key {
+            Some(k) => Storage::get_oracle_config(env, k),
+            None => Storage::get_default_oracle_config(env),
         };
 
-        Ok(price_data)
+        if let Some(err) = Self::evaluate(env, &config, key, price, timestamp) {
+            return Err(err);
+        }
+
+        if config.deviation_threshold_bps > 0
+            && let Some(k) = key
+        {
+            Storage::set_last_oracle_price(env, k, price);
+        }
+
+        Ok(PriceData { price, timestamp })
+    }
+
+    /// Pure health check: returns the first violation found, or `None` when healthy.
+    /// Only reads storage (last accepted price for the deviation check).
+    fn evaluate(
+        env: &Env,
+        config: &OracleConfig,
+        key: Option<&Address>,
+        price: i128,
+        timestamp: u64,
+    ) -> Option<Error> {
+        if price <= 0 {
+            return Some(Error::InvalidOraclePrice);
+        }
+        if timestamp + config.max_age_seconds < env.ledger().timestamp() {
+            return Some(Error::StaleOraclePrice);
+        }
+        if config.min_confidence > 0 && price < config.min_confidence {
+            return Some(Error::OracleConfidenceTooLow);
+        }
+        if config.deviation_threshold_bps > 0
+            && let Some(k) = key
+            && let Some(last) = Storage::get_last_oracle_price(env, k)
+            && last > 0
+        {
+            let diff = (price - last).abs();
+            let bps = diff.checked_mul(10_000).map(|x| x / last).unwrap_or(i128::MAX);
+            if bps > config.deviation_threshold_bps as i128 {
+                return Some(Error::OraclePriceDeviationTooHigh);
+            }
+        }
+        None
+    }
+
+    /// Keeper entry: re-check an RWA feed and persist a breaker trip if it is unhealthy.
+    /// Returns `true` when healthy. Never reverts on an unhealthy feed, so the trip sticks.
+    pub fn refresh_rwa_oracle(env: &Env, neko_token: &Address) -> bool {
+        let oracle_client = neko_oracle::Client::new(env, &Storage::get_neko_oracle(env));
+        let pegged_asset = oracle_client.get_asset_id_from_token(neko_token);
+        match oracle_client.lastprice(&Asset::Other(pegged_asset)) {
+            Some(data) => Self::apply_health_check(env, neko_token, data.price, data.timestamp),
+            None => {
+                Self::trip(env, neko_token, 0);
+                false
+            }
+        }
+    }
+
+    /// Keeper entry: re-check a crypto feed and persist a breaker trip if it is unhealthy.
+    /// Returns `true` when healthy (or when the asset has no token contract to key on).
+    pub fn refresh_crypto_oracle(env: &Env, asset: &Symbol) -> bool {
+        let key = match Storage::get_token_contract(env, asset) {
+            Some(k) => k,
+            None => return true,
+        };
+        let oracle_client = neko_oracle::Client::new(env, &Storage::get_reflector_oracle(env));
+        match oracle_client.lastprice(&Asset::Other(asset.clone())) {
+            Some(data) => Self::apply_health_check(env, &key, data.price, data.timestamp),
+            None => {
+                Self::trip(env, &key, 0);
+                false
+            }
+        }
+    }
+
+    fn apply_health_check(env: &Env, key: &Address, price: i128, timestamp: u64) -> bool {
+        let config = Storage::get_oracle_config(env, key);
+        match Self::evaluate(env, &config, Some(key), price, timestamp) {
+            Some(err) => {
+                Self::trip(env, key, Self::reason_code(err));
+                false
+            }
+            None => {
+                if config.deviation_threshold_bps > 0 {
+                    Storage::set_last_oracle_price(env, key, price);
+                }
+                true
+            }
+        }
+    }
+
+    fn trip(env: &Env, key: &Address, reason: u32) {
+        Storage::set_circuit_breaker(env, key, true);
+        Events::circuit_breaker_tripped(env, key, reason);
+    }
+
+    fn reason_code(err: Error) -> u32 {
+        match err {
+            Error::StaleOraclePrice => 2,
+            Error::OracleConfidenceTooLow => 3,
+            Error::OraclePriceDeviationTooHigh => 4,
+            _ => 1,
+        }
     }
 
     /// Get price with decimals from RWA Oracle
