@@ -3,7 +3,7 @@ use soroban_sdk::{Address, Env, Symbol, contract, contractimpl};
 use crate::admin::Admin;
 use crate::common::error::Error;
 use crate::common::storage::Storage;
-use crate::common::types::{AssetType, InterestRateParams, PoolInitConfig, PoolState};
+use crate::common::types::{AssetType, InterestRateParams, OracleConfig, PoolInitConfig, PoolState};
 use crate::operations::bad_debt::BadDebt;
 use crate::operations::borrowing::Borrowing;
 use crate::operations::collateral::Collateral;
@@ -11,6 +11,7 @@ use crate::operations::interest::Interest;
 use crate::operations::interest_auction::InterestAuction;
 use crate::operations::lending::Lending;
 use crate::operations::liquidations::Liquidations;
+use crate::operations::oracles::Oracles;
 
 /// Main lending contract implementation
 #[contract]
@@ -136,6 +137,41 @@ impl LendingContract {
     /// Get accumulated treasury fees (not yet collected) for an asset.
     pub fn get_treasury_credit(env: Env, asset: Symbol) -> i128 {
         Admin::get_treasury_credit(&env, &asset)
+    }
+
+    /// Set the per-asset oracle validation config (max age, min confidence, deviation). Admin-only.
+    pub fn set_oracle_config(env: Env, asset: Address, config: OracleConfig) {
+        Admin::set_oracle_config(&env, &asset, &config);
+    }
+
+    /// Get the effective oracle config for an asset (its own, else the global default).
+    pub fn get_oracle_config(env: Env, asset: Address) -> OracleConfig {
+        Admin::get_oracle_config(&env, &asset)
+    }
+
+    /// Set the global fallback oracle config used by assets without an explicit one. Admin-only.
+    pub fn set_default_oracle_config(env: Env, config: OracleConfig) {
+        Admin::set_default_oracle_config(&env, &config);
+    }
+
+    /// Clear a tripped circuit breaker for an asset, re-enabling activity. Admin-only.
+    pub fn reset_circuit_breaker(env: Env, asset: Address) {
+        Admin::reset_circuit_breaker(&env, &asset);
+    }
+
+    /// Whether an asset's oracle circuit breaker is currently tripped.
+    pub fn is_circuit_breaker_tripped(env: Env, asset: Address) -> bool {
+        Admin::is_circuit_breaker_tripped(&env, &asset)
+    }
+
+    /// Keeper entry: re-check a crypto feed and trip its breaker if unhealthy. Returns `true` if healthy.
+    pub fn refresh_crypto_oracle(env: Env, asset: Symbol) -> bool {
+        Oracles::refresh_crypto_oracle(&env, &asset)
+    }
+
+    /// Keeper entry: re-check an RWA feed and trip its breaker if unhealthy. Returns `true` if healthy.
+    pub fn refresh_rwa_oracle(env: Env, neko_token: Address) -> bool {
+        Oracles::refresh_rwa_oracle(&env, &neko_token)
     }
 
     /// Upgrade the contract to a new WASM hash

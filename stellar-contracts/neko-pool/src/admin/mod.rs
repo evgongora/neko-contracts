@@ -4,7 +4,8 @@ use crate::common::error::Error;
 use crate::common::events::Events;
 use crate::common::storage::Storage;
 use crate::common::types::{
-    AssetType, CONFIG_DELAY_SECONDS, InterestRateParams, PoolState, QueuedReserveConfig, SCALAR_7,
+    AssetType, CONFIG_DELAY_SECONDS, InterestRateParams, OracleConfig, PoolState,
+    QueuedReserveConfig, SCALAR_7,
 };
 
 // Pool state ordinals pushed by the backstop contract.
@@ -324,6 +325,43 @@ impl Admin {
     /// Get accumulated treasury fees for an asset (not yet collected).
     pub fn get_treasury_credit(env: &Env, asset: &Symbol) -> i128 {
         Storage::get_reserve_data(env, asset).treasury_credit
+    }
+
+    /// Set the per-asset oracle validation config (keyed by token address). Admin-only.
+    pub fn set_oracle_config(env: &Env, asset: &Address, config: &OracleConfig) {
+        Self::require_admin(env);
+        // A zero staleness window would reject every reading and brick the feed.
+        if config.max_age_seconds == 0 {
+            panic_with_error!(env, Error::InvalidOraclePrice);
+        }
+        Storage::set_oracle_config(env, asset, config);
+        Events::oracle_config_set(env, asset);
+    }
+
+    /// Get the effective oracle config for an asset (its own, else the global default).
+    pub fn get_oracle_config(env: &Env, asset: &Address) -> OracleConfig {
+        Storage::get_oracle_config(env, asset)
+    }
+
+    /// Set the global fallback oracle config used by assets without an explicit one. Admin-only.
+    pub fn set_default_oracle_config(env: &Env, config: &OracleConfig) {
+        Self::require_admin(env);
+        if config.max_age_seconds == 0 {
+            panic_with_error!(env, Error::InvalidOraclePrice);
+        }
+        Storage::set_default_oracle_config(env, config);
+    }
+
+    /// Clear a tripped circuit breaker, re-enabling activity on the asset. Admin-only.
+    pub fn reset_circuit_breaker(env: &Env, asset: &Address) {
+        Self::require_admin(env);
+        Storage::set_circuit_breaker(env, asset, false);
+        Events::circuit_breaker_reset(env, asset);
+    }
+
+    /// Whether the circuit breaker for an asset is currently tripped (paused).
+    pub fn is_circuit_breaker_tripped(env: &Env, asset: &Address) -> bool {
+        Storage::is_circuit_breaker_tripped(env, asset)
     }
 
     /// Upgrade the contract to a new WASM hash
