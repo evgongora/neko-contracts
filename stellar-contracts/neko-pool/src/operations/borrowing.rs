@@ -32,6 +32,13 @@ impl Borrowing {
             return Err(Error::PoolOnIce);
         }
 
+        // Circuit-breaker gate: refuse to borrow an asset whose oracle feed is paused.
+        if let Some(debt_token) = Storage::get_token_contract(env, asset)
+            && Storage::is_circuit_breaker_tripped(env, &debt_token)
+        {
+            return Err(Error::OracleCircuitBreakerTripped);
+        }
+
         // Check reserve is enabled and capture l_factor
         let l_factor = if let Some(params) = Storage::get_interest_rate_params(env, asset) {
             if !params.enabled {

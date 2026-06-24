@@ -30,6 +30,16 @@ impl Liquidations {
             return Err(Error::CDPNotInsolvent);
         }
 
+        // Circuit-breaker gate: pause liquidations when the collateral or debt feed is paused.
+        if Storage::is_circuit_breaker_tripped(env, neko_token) {
+            return Err(Error::OracleCircuitBreakerTripped);
+        }
+        if let Some(debt_token) = Storage::get_token_contract(env, debt_asset)
+            && Storage::is_circuit_breaker_tripped(env, &debt_token)
+        {
+            return Err(Error::OracleCircuitBreakerTripped);
+        }
+
         // Calculate health factor
         let health_factor = Self::calculate_health_factor(env, borrower)?;
 
