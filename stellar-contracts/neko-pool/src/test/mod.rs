@@ -1,10 +1,12 @@
 #![cfg(test)]
 extern crate std;
 
-use crate::common::types::{AssetType, InterestRateParams, PoolInitConfig, PoolState};
+use crate::common::types::{AssetType, InterestRateParams, OracleConfig, PoolInitConfig, PoolState};
 use crate::neko_oracle;
-use crate::{LendingContract, LendingContractClient};
-use soroban_sdk::{Address, Env, Symbol, symbol_short, testutils::Address as _, vec};
+use crate::{Error, LendingContract, LendingContractClient};
+use soroban_sdk::{
+    Address, Env, Symbol, symbol_short, testutils::Address as _, testutils::Ledger, vec,
+};
 
 // Helper: Create a test oracle contract
 fn create_oracle(e: &Env) -> (neko_oracle::Client<'_>, Address) {
@@ -385,4 +387,259 @@ fn test_backstop_token_setup() {
 
     // Verify pool is configured correctly
     assert_eq!(client.get_pool_state(), PoolState::OnIce);
+}
+
+// ========== Oracle Config & Circuit Breaker Tests ==========
+
+fn set_time(env: &Env, timestamp: u64) {
+    env.ledger().with_mut(|li| li.timestamp = timestamp);
+}
+
+/// Spin up a pool wired to a reflector oracle, with a registered USDC crypto asset.
+/// Returns (pool client, reflector oracle client, USDC symbol, USDC token address).
+fn setup_crypto_pool(
+    env: &Env,
+) -> (
+    LendingContractClient<'_>,
+    neko_oracle::Client<'_>,
+    Symbol,
+    Address,
+) {
+    env.mock_all_auths();
+    let admin = Address::generate(env);
+    let (_, neko_oracle_addr) = create_oracle(env);
+    let (reflector, reflector_addr) = create_oracle(env);
+
+    let client = create_lending_contract(env, admin, neko_oracle_addr, reflector_addr);
+
+    let usdc = symbol_short!("USDC");
+    let usdc_token = Address::generate(env);
+    client.set_token_contract(&usdc, &usdc_token, &AssetType::Crypto);
+
+    (client, reflector, usdc, usdc_token)
+}
+
+fn usdc_asset(env: &Env) -> neko_oracle::Asset {
+    neko_oracle::Asset::Other(Symbol::new(env, "USDC"))
+}
+
+#[test]
+fn test_oracle_config_set_and_get() {
+    let env = Env::default();
+    let (client, _reflector, _usdc, usdc_token) = setup_crypto_pool(&env);
+
+    let config = OracleConfig {
+        max_age_seconds: 3600,
+        min_confidence: 50,
+        deviation_threshold_bps: 1000,
+    };
+    client.set_oracle_config(&usdc_token, &config);
+
+    let fetched = client.get_oracle_config(&usdc_token);
+    assert_eq!(fetched.max_age_seconds, 3600);
+    assert_eq!(fetched.min_confidence, 50);
+    assert_eq!(fetched.deviation_threshold_bps, 1000);
+}
+
+#[test]
+fn test_unconfigured_asset_uses_default_config() {
+    let env = Env::default();
+    let (client, _reflector, _usdc, usdc_token) = setup_crypto_pool(&env);
+
+    // No explicit config -> 7-day staleness default, checks disabled.
+    let fetched = client.get_oracle_config(&usdc_token);
+    assert_eq!(fetched.max_age_seconds, 7 * 24 * 60 * 60);
+    assert_eq!(fetched.min_confidence, 0);
+    assert_eq!(fetched.deviation_threshold_bps, 0);
+}
+
+#[test]
+fn test_fresh_price_is_healthy() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 3600,
+            min_confidence: 0,
+            deviation_threshold_bps: 0,
+        },
+    );
+
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000);
+
+    set_time(&env, 1000 + 1800); // within the 1h window
+    assert!(client.refresh_crypto_oracle(&usdc));
+    assert!(!client.is_circuit_breaker_tripped(&usdc_token));
+}
+
+#[test]
+fn test_stale_price_trips_breaker() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 3600,
+            min_confidence: 0,
+            deviation_threshold_bps: 0,
+        },
+    );
+
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000);
+
+    set_time(&env, 1000 + 3601); // just past the 1h window
+    assert!(!client.refresh_crypto_oracle(&usdc));
+    assert!(client.is_circuit_breaker_tripped(&usdc_token));
+}
+
+#[test]
+fn test_low_confidence_trips_breaker() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    // Reading must be >= 1000 to be trusted.
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 1_000_000,
+            min_confidence: 1000,
+            deviation_threshold_bps: 0,
+        },
+    );
+
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000); // below floor
+
+    assert!(!client.refresh_crypto_oracle(&usdc));
+    assert!(client.is_circuit_breaker_tripped(&usdc_token));
+}
+
+#[test]
+fn test_deviation_threshold_trips_breaker() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    // Allow at most a 10% move versus the last accepted price.
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 1_000_000,
+            min_confidence: 0,
+            deviation_threshold_bps: 1000,
+        },
+    );
+
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000);
+    assert!(client.refresh_crypto_oracle(&usdc)); // establishes baseline
+    assert!(!client.is_circuit_breaker_tripped(&usdc_token));
+
+    set_time(&env, 2000);
+    reflector.set_asset_price(&usdc_asset(&env), &200, &2000); // +100%
+    assert!(!client.refresh_crypto_oracle(&usdc));
+    assert!(client.is_circuit_breaker_tripped(&usdc_token));
+}
+
+#[test]
+fn test_admin_reset_clears_breaker() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 3600,
+            min_confidence: 0,
+            deviation_threshold_bps: 0,
+        },
+    );
+
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000);
+    set_time(&env, 1000 + 3601);
+    assert!(!client.refresh_crypto_oracle(&usdc));
+    assert!(client.is_circuit_breaker_tripped(&usdc_token));
+
+    client.reset_circuit_breaker(&usdc_token);
+    assert!(!client.is_circuit_breaker_tripped(&usdc_token));
+}
+
+#[test]
+fn test_borrow_rejected_when_breaker_tripped_then_restored_after_reset() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    // Enable the reserve and open the pool.
+    client.queue_set_reserve_params(&usdc, &default_interest_params());
+    client.apply_queued_reserve_params(&usdc);
+    client.set_pool_state(&PoolState::Active);
+
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 3600,
+            min_confidence: 0,
+            deviation_threshold_bps: 0,
+        },
+    );
+
+    // Trip the breaker with a stale reading.
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000);
+    set_time(&env, 1000 + 3601);
+    assert!(!client.refresh_crypto_oracle(&usdc));
+
+    let borrower = Address::generate(&env);
+    assert_eq!(
+        client.try_borrow(&borrower, &usdc, &1000),
+        Err(Ok(Error::OracleCircuitBreakerTripped))
+    );
+
+    // Admin clears the breaker and a fresh price is published.
+    client.reset_circuit_breaker(&usdc_token);
+    set_time(&env, 8000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &8000);
+
+    // Borrow no longer blocked by the breaker and the fresh price validates; it now
+    // fails deeper in the flow (empty pool) rather than on the oracle gate.
+    assert_eq!(
+        client.try_borrow(&borrower, &usdc, &1000),
+        Err(Ok(Error::InsufficientPoolBalance))
+    );
+}
+
+#[test]
+fn test_borrow_rejects_stale_price_via_per_asset_config() {
+    let env = Env::default();
+    let (client, reflector, usdc, usdc_token) = setup_crypto_pool(&env);
+
+    client.queue_set_reserve_params(&usdc, &default_interest_params());
+    client.apply_queued_reserve_params(&usdc);
+    client.set_pool_state(&PoolState::Active);
+
+    // 1h staleness window — far stricter than the legacy 7-day constant.
+    client.set_oracle_config(
+        &usdc_token,
+        &OracleConfig {
+            max_age_seconds: 3600,
+            min_confidence: 0,
+            deviation_threshold_bps: 0,
+        },
+    );
+
+    set_time(&env, 1000);
+    reflector.set_asset_price(&usdc_asset(&env), &100, &1000);
+    set_time(&env, 1000 + 3601); // stale under 1h, fresh under the old 7-day rule
+
+    // Breaker is NOT tripped here; the price-path validation rejects the stale read.
+    let borrower = Address::generate(&env);
+    assert_eq!(
+        client.try_borrow(&borrower, &usdc, &1000),
+        Err(Ok(Error::StaleOraclePrice))
+    );
 }
